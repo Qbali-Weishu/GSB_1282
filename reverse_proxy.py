@@ -6,6 +6,7 @@ import http.server
 import socketserver
 import http.client
 import json
+import codecs
 from urllib.parse import urlparse
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -178,9 +179,15 @@ class StreamingJSONArrayParser:
                         is_incomplete = False
                         
                         if 'Unterminated string' in error_msg:
-                            # 未终止的字符串，很可能是数据不完整
-                            is_incomplete = (len(self._buffer) < 200 or 
-                                           error_pos_in_buf > len(self._buffer) * 0.5)
+                            # 未终止的字符串，判断是否是数据不完整
+                            # 注意：对于这种错误，错误位置是字符串开始的位置
+                            # 字符串内部的字符不应该被视为"有效数据"
+                            # 所以不需要检查 has_valid_after
+                            buf_len = len(self._buffer)
+                            # 条件：
+                            # 1. buffer 长度 < 100 字节（很小，很可能是数据不完整）
+                            # 2. 或者错误位置在 buffer 最后 20 个字节内
+                            is_incomplete = (buf_len < 100 or error_pos_in_buf > buf_len - 20)
                         else:
                             # 检查错误位置后是否有有效数据
                             has_valid_after = False
@@ -417,6 +424,66 @@ def decode_bytes(data: bytes) -> str:
     return data.decode('latin-1')
 
 
+def decode_bytes_with_buffer(data: bytes, final: bool = False) -> Tuple[str, bytes]:
+    """
+    增量解码字节数据，处理不完整的多字节字符
+    
+    Args:
+        data: 要解码的字节数据
+        final: 是否是最后一次解码（如果是，会强制解码剩余数据）
+        
+    Returns:
+        (已解码的文本, 剩余的不完整字节)
+    """
+    if not data:
+        return '', b''
+    
+    # 按顺序尝试每种编码
+    for encoding in COMMON_ENCODINGS:
+        try:
+            # 尝试增量解码
+            decoder = codecs.getincrementaldecoder(encoding)(errors='strict')
+            result = ''
+            remaining = b''
+            
+            # 尝试完整解码
+            if final:
+                # 最后一次解码，强制解码所有数据
+                result = decoder.decode(data, final=True)
+                remaining = b''
+            else:
+                # 非最后一次解码，处理不完整字符
+                try:
+                    result = decoder.decode(data, final=False)
+                    remaining = b''
+                except UnicodeDecodeError as e:
+                    # 如果解码失败，尝试解码到错误位置之前
+                    if e.start > 0:
+                        try:
+                            result = decoder.decode(data[:e.start], final=True)
+                            remaining = data[e.start:]
+                        except:
+                            # 如果还是失败，回退到检查不完整的多字节字符
+                            result = ''
+                            remaining = data
+                    else:
+                        result = ''
+                        remaining = data
+            
+            return result, remaining
+            
+        except (UnicodeDecodeError, LookupError, Exception):
+            # 尝试下一种编码
+            continue
+    
+    # 所有编码都失败，使用 latin-1 作为最后手段
+    try:
+        return data.decode('latin-1'), b''
+    except:
+        # 极端情况，返回空和原始数据
+        return '', data
+
+
 # ============================================================================
 # HTTP 反向代理处理器
 # ============================================================================
@@ -486,15 +553,18 @@ class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
         """
         流式转发请求到上游服务器
         
-        对于 POST/PUT 等有请求体的方法，使用分块传输编码
-        避免将整个请求体加载到内存
+        策略：
+        1. 有 Content-Length：按块读发，保留 Content-Length
+        2. 有 Transfer-Encoding: chunked：用 chunked 转发
+        3. 其他情况：读取整个 body
         """
         conn = http.client.HTTPConnection(host, port)
         
         # 准备请求头
         headers = {}
-        has_body = False
         content_length = 0
+        has_content_length = False
+        is_chunked = False
         
         for key, value in self.headers.items():
             key_lower = key.lower()
@@ -502,9 +572,14 @@ class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
             if key_lower == 'content-length':
                 try:
                     content_length = int(value)
-                    has_body = content_length > 0
+                    has_content_length = content_length > 0
                 except ValueError:
                     pass
+                continue  # 稍后处理
+            
+            if key_lower == 'transfer-encoding':
+                if 'chunked' in value.lower():
+                    is_chunked = True
                 continue  # 稍后处理
             
             if key_lower in ['host', 'connection']:
@@ -512,10 +587,38 @@ class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
             
             headers[key] = value
         
-        # 对于有请求体的方法，使用流式传输
+        # 处理请求体
         body = None
-        if has_body and self.command in ('POST', 'PUT', 'PATCH'):
-            # 使用分块传输编码
+        
+        # 情况 1：有 Content-Length，按块流式转发
+        if has_content_length and self.command in ('POST', 'PUT', 'PATCH'):
+            # 保留 Content-Length，按块读发
+            headers['Content-Length'] = str(content_length)
+            
+            # 发送请求头
+            conn.putrequest(self.command, path, skip_host=True, skip_accept_encoding=True)
+            for key, value in headers.items():
+                conn.putheader(key, value)
+            conn.endheaders()
+            
+            # 流式发送请求体（按块读发，不转 chunked）
+            remaining = content_length
+            while remaining > 0:
+                chunk_size = min(BUFFER_SIZE, remaining)
+                chunk = self.rfile.read(chunk_size)
+                if not chunk:
+                    break
+                
+                # 直接发送，不转 chunked 格式
+                conn.send(chunk)
+                
+                remaining -= len(chunk)
+            
+            return conn.getresponse()
+        
+        # 情况 2：客户端是 chunked 编码
+        elif is_chunked and self.command in ('POST', 'PUT', 'PATCH'):
+            # 用 chunked 转发
             headers['Transfer-Encoding'] = 'chunked'
             
             # 发送请求头
@@ -524,11 +627,11 @@ class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
                 conn.putheader(key, value)
             conn.endheaders()
             
-            # 流式发送请求体
-            remaining = content_length
-            while remaining > 0:
-                chunk_size = min(BUFFER_SIZE, remaining)
-                chunk = self.rfile.read(chunk_size)
+            # 读取并转发 chunked 编码的请求体
+            # 注意：BaseHTTPRequestHandler 会自动解码 chunked，所以我们需要按流读取
+            # 这里简化处理：读取直到 EOF，用 chunked 转发
+            while True:
+                chunk = self.rfile.read(BUFFER_SIZE)
                 if not chunk:
                     break
                 
@@ -536,19 +639,18 @@ class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
                 conn.send(f"{len(chunk):X}\r\n".encode('ascii'))
                 conn.send(chunk)
                 conn.send(b"\r\n")
-                
-                remaining -= len(chunk)
             
             # 发送结束标记
             conn.send(b"0\r\n\r\n")
             
             return conn.getresponse()
         
+        # 情况 3：其他情况
         else:
-            # 没有请求体，直接发送请求
-            if content_length > 0:
+            # 有 Content-Length 但不是 POST/PUT/PATCH，或者没有请求体
+            if has_content_length:
                 headers['Content-Length'] = str(content_length)
-                # 读取请求体（如果有 Content-Length）
+                # 读取请求体
                 body = self.rfile.read(content_length)
             
             conn.request(
@@ -568,14 +670,20 @@ class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
         
         self.send_response(200)
         
-        # 转发响应头
+        # 转发响应头（过滤掉会与 send_response 冲突的头）
         for key, value in response.getheaders():
             key_lower = key.lower()
+            # 过滤掉：
+            # - content-type, content-length, transfer-encoding: 我们自己设置
+            # - connection: 我们自己设置
+            # - server, date: send_response 会自动设置，避免冲突
             if key_lower in [
                 'content-type',
                 'content-length',
                 'transfer-encoding',
-                'connection'
+                'connection',
+                'server',
+                'date'
             ]:
                 continue
             self.send_header(key, value)
@@ -598,6 +706,7 @@ class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
         csv_converter = CSVStreamConverter(flatten_nested=False)
         
         total_received = 0
+        bytes_buffer = b''  # 用于处理不完整的 UTF-8 多字节字符
         
         while True:
             try:
@@ -611,21 +720,40 @@ class ReverseProxyHandler(http.server.BaseHTTPRequestHandler):
             
             total_received += len(chunk)
             
-            # 解码（尝试多种编码）
-            text = decode_bytes(chunk)
+            # 将新数据追加到 bytes 缓冲区
+            bytes_buffer += chunk
             
-            # 增量解析
-            try:
-                objects = json_parser.feed(text)
-            except JSONParseError as e:
-                raise DataFormatError(f"{ERROR_JSON_PARSE}: {e.message}", e.details) from e
+            # 尝试解码
+            text, bytes_buffer = decode_bytes_with_buffer(bytes_buffer)
             
-            # 转换并发送
-            for obj in objects:
-                csv_line = csv_converter.convert(obj)
-                if csv_line:
-                    self.wfile.write(csv_line.encode('utf-8'))
-                    self.wfile.flush()
+            if text:
+                # 增量解析
+                try:
+                    objects = json_parser.feed(text)
+                except JSONParseError as e:
+                    raise DataFormatError(f"{ERROR_JSON_PARSE}: {e.message}", e.details) from e
+                
+                # 转换并发送
+                for obj in objects:
+                    csv_line = csv_converter.convert(obj)
+                    if csv_line:
+                        self.wfile.write(csv_line.encode('utf-8'))
+                        self.wfile.flush()
+        
+        # 处理剩余的 bytes 缓冲区（尝试解码剩余数据）
+        if bytes_buffer:
+            text, _ = decode_bytes_with_buffer(bytes_buffer, final=True)
+            if text:
+                try:
+                    objects = json_parser.feed(text)
+                except JSONParseError as e:
+                    raise DataFormatError(f"{ERROR_JSON_PARSE}: {e.message}", e.details) from e
+                
+                for obj in objects:
+                    csv_line = csv_converter.convert(obj)
+                    if csv_line:
+                        self.wfile.write(csv_line.encode('utf-8'))
+                        self.wfile.flush()
         
         # 检查解析完成状态
         if total_received > 0:
